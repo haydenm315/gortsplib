@@ -1780,6 +1780,238 @@ func TestClientPlayAnyPort(t *testing.T) {
 	}
 }
 
+// sdpPortTestServer is a minimal RTSP server that sends a SDP with the given
+// media ports and reports the client ports of every SETUP request.
+func sdpPortTestServer(
+	t *testing.T,
+	l net.Listener,
+	sdpPorts []int,
+	setupPorts chan<- [2]int,
+) {
+	nconn, err := l.Accept()
+	require.NoError(t, err)
+	defer nconn.Close()
+	conn := conn.NewConn(bufio.NewReader(nconn), nconn)
+
+	rtpListener, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer rtpListener.Close()
+
+	rtcpListener, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer rtcpListener.Close()
+
+	streamURL := "rtsp://" + l.Addr().String() + "/teststream"
+
+	medias := make([]*description.Media, len(sdpPorts))
+	for i := range sdpPorts {
+		medias[i] = &description.Media{
+			Type:    description.MediaTypeVideo,
+			Formats: []format.Format{testH264Media.Formats[0]},
+		}
+	}
+
+	sdp := mediasToSDP(medias)
+	for _, port := range sdpPorts {
+		sdp = bytes.Replace(sdp, []byte("m=video 0 "),
+			[]byte("m=video "+strconv.Itoa(port)+" "), 1)
+	}
+
+	var firstClientPorts *[2]int
+
+	for {
+		req, err2 := conn.ReadRequest()
+		if err2 != nil {
+			return
+		}
+
+		switch req.Method {
+		case base.Options:
+			err2 = conn.WriteResponse(&base.Response{
+				StatusCode: base.StatusOK,
+				Header: base.Header{
+					"Public": base.HeaderValue{"DESCRIBE, ANNOUNCE, SETUP, PLAY, RECORD"},
+				},
+			})
+
+		case base.Describe:
+			err2 = conn.WriteResponse(&base.Response{
+				StatusCode: base.StatusOK,
+				Header: base.Header{
+					"Content-Type": base.HeaderValue{"application/sdp"},
+					"Content-Base": base.HeaderValue{streamURL + "/"},
+				},
+				Body: sdp,
+			})
+
+		case base.Setup:
+			var th headers.Transport
+			err2 = th.Unmarshal(req.Header["Transport"])
+			require.NoError(t, err2)
+			require.NotNil(t, th.ClientPorts)
+			setupPorts <- *th.ClientPorts
+
+			if firstClientPorts == nil {
+				firstClientPorts = th.ClientPorts
+			}
+
+			err2 = conn.WriteResponse(&base.Response{
+				StatusCode: base.StatusOK,
+				Header: base.Header{
+					"Session": base.HeaderValue{"ABCDEF"},
+					"Transport": headers.Transport{
+						Protocol:    headers.TransportProtocolUDP,
+						Delivery:    new(headers.TransportDeliveryUnicast),
+						ClientPorts: th.ClientPorts,
+						ServerPorts: &[2]int{
+							rtpListener.LocalAddr().(*net.UDPAddr).Port,
+							rtcpListener.LocalAddr().(*net.UDPAddr).Port,
+						},
+					}.Marshal(),
+				},
+			})
+
+		case base.Play:
+			err2 = conn.WriteResponse(&base.Response{StatusCode: base.StatusOK})
+			require.NoError(t, err2)
+
+			_, err2 = rtpListener.WriteTo(testRTPPacketMarshaled, &net.UDPAddr{
+				IP:   net.ParseIP("127.0.0.1"),
+				Port: firstClientPorts[0],
+			})
+
+		default:
+			err2 = conn.WriteResponse(&base.Response{StatusCode: base.StatusOK})
+		}
+		require.NoError(t, err2)
+	}
+}
+
+func TestClientPlayHonorSDPPortChoice(t *testing.T) {
+	for _, ca := range []struct {
+		name          string
+		sdpPorts      []int
+		honorSDP      bool
+		holdPort      bool
+		explicitPorts [2]int
+		clientPorts   [][2]int
+	}{
+		{
+			name:        "enabled",
+			sdpPorts:    []int{24000},
+			honorSDP:    true,
+			clientPorts: [][2]int{{24000, 24001}},
+		},
+		{
+			name:        "disabled",
+			sdpPorts:    []int{24000},
+			clientPorts: [][2]int{{41000, 41001}},
+		},
+		{
+			name:        "zero port",
+			sdpPorts:    []int{0},
+			honorSDP:    true,
+			clientPorts: [][2]int{{41000, 41001}},
+		},
+		{
+			name:        "odd port",
+			sdpPorts:    []int{24001},
+			honorSDP:    true,
+			clientPorts: [][2]int{{41000, 41001}},
+		},
+		{
+			name:        "maximum port",
+			sdpPorts:    []int{65535},
+			honorSDP:    true,
+			clientPorts: [][2]int{{41000, 41001}},
+		},
+		{
+			name:        "same port in multiple medias",
+			sdpPorts:    []int{24000, 24000},
+			honorSDP:    true,
+			clientPorts: [][2]int{{24000, 24001}, {41000, 41001}},
+		},
+		{
+			name:        "port in use",
+			sdpPorts:    []int{24000},
+			honorSDP:    true,
+			holdPort:    true,
+			clientPorts: [][2]int{{41000, 41001}},
+		},
+		{
+			name:          "explicit ports",
+			sdpPorts:      []int{24000},
+			honorSDP:      true,
+			explicitPorts: [2]int{42000, 42001},
+			clientPorts:   [][2]int{{42000, 42001}},
+		},
+	} {
+		t.Run(ca.name, func(t *testing.T) {
+			if ca.holdPort {
+				pc, err := net.ListenPacket("udp", ":24000")
+				require.NoError(t, err)
+				defer pc.Close()
+			}
+
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer l.Close()
+
+			setupPorts := make(chan [2]int, len(ca.sdpPorts))
+			serverDone := make(chan struct{})
+			defer func() { <-serverDone }()
+
+			go func() {
+				defer close(serverDone)
+				sdpPortTestServer(t, l, ca.sdpPorts, setupPorts)
+			}()
+
+			u, err := base.ParseURL("rtsp://" + l.Addr().String() + "/teststream")
+			require.NoError(t, err)
+
+			c := Client{
+				Scheme:             u.Scheme,
+				Host:               u.Host,
+				HonorSDPPortChoice: ca.honorSDP,
+				UDPSourcePortRange: [2]uint16{41000, 41001},
+			}
+			err = c.Start()
+			require.NoError(t, err)
+			defer c.Close()
+
+			sd, _, err := c.Describe(u)
+			require.NoError(t, err)
+
+			for _, medi := range sd.Medias {
+				_, err = c.Setup(sd.BaseURL, medi, ca.explicitPorts[0], ca.explicitPorts[1])
+				require.NoError(t, err)
+			}
+
+			for _, expected := range ca.clientPorts {
+				require.Equal(t, expected, <-setupPorts)
+			}
+
+			packetRecv := make(chan struct{}, 1)
+			c.OnPacketRTPAny(func(_ *description.Media, _ format.Format, pkt *rtp.Packet) {
+				require.Equal(t, &testRTPPacket, pkt)
+				select {
+				case packetRecv <- struct{}{}:
+				default:
+				}
+			})
+
+			_, err = c.Play(nil)
+			require.NoError(t, err)
+
+			select {
+			case <-packetRecv:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for RTP packet")
+			}
+		})
+	}
+}
+
 func TestClientPlayAutomaticProtocol(t *testing.T) {
 	t.Run("switch after status code", func(t *testing.T) {
 		l, err := net.Listen("tcp", "localhost:8554")

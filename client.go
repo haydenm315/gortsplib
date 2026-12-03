@@ -517,6 +517,15 @@ type Client struct {
 	// This can be a security issue.
 	// It defaults to false.
 	AnyPortEnable bool
+	// when reading with UDP, use the RTP port recommended by the server in the
+	// SDP media line, and the following port, as client ports.
+	// This means that the server picks which local ports are bound.
+	// It applies only to medias returned by Describe, and only when Setup is
+	// called with zero client ports. The recommendation is ignored, and ports
+	// are chosen automatically, when the port is zero or odd, when it is already
+	// in use by another media, or when it cannot be bound.
+	// It defaults to false.
+	HonorSDPPortChoice bool
 	// If the client is reading with UDP, it must receive
 	// at least a packet within this timeout, otherwise it switches to TCP.
 	// It defaults to 3 seconds.
@@ -610,6 +619,7 @@ type Client struct {
 	useGetParameter       bool
 	lastDescribeURL       *base.URL
 	lastDescribeDesc      *description.Session
+	sdpRTPPorts           map[*description.Media]int
 	baseURL               *base.URL
 	announceData          map[*description.Media]*clientAnnounceDataMedia // record
 	setuppedTransport     *SessionTransport
@@ -1070,6 +1080,26 @@ func (c *Client) reset() {
 	c.stdChannelSetupped = false
 	c.setuppedMedias = nil
 	c.tcpCallbackByChannel = nil
+	c.sdpRTPPorts = nil
+}
+
+// sdpRTPPort returns the RTP port recommended in the SDP for a media,
+// if it is usable.
+func (c *Client) sdpRTPPort(medi *description.Media) (int, bool) {
+	port, ok := c.sdpRTPPorts[medi]
+	if !ok || port <= 0 || port >= 65535 || (port%2) != 0 {
+		return 0, false
+	}
+
+	for _, cm := range c.setuppedMedias {
+		for _, l := range []*clientUDPListener{cm.udpRTPListener, cm.udpRTCPListener} {
+			if l != nil && (l.port() == port || l.port() == port+1) {
+				return 0, false
+			}
+		}
+	}
+
+	return port, true
 }
 
 func (c *Client) checkState(allowed map[clientState]struct{}) error {
@@ -1619,6 +1649,14 @@ func (c *Client) doDescribe(u *base.URL) (*description.Session, *base.Response, 
 	c.lastDescribeURL = u
 	c.lastDescribeDesc = &desc
 
+	c.sdpRTPPorts = nil
+	if c.HonorSDPPortChoice {
+		c.sdpRTPPorts = make(map[*description.Media]int)
+		for i, md := range ssd.MediaDescriptions {
+			c.sdpRTPPorts[desc.Medias[i]] = md.MediaName.Port.Value
+		}
+	}
+
 	return &desc, res, nil
 }
 
@@ -1837,15 +1875,30 @@ func (c *Client) doSetup(
 				return nil, liberrors.ErrClientUDPPortsNotConsecutive{}
 			}
 
-			udpRTPListener, udpRTCPListener, err = createUDPListenerPair(
-				c,
-				false,
-				nil,
-				net.JoinHostPort("", strconv.FormatInt(int64(rtpPort), 10)),
-				net.JoinHostPort("", strconv.FormatInt(int64(rtcpPort), 10)),
-			)
-			if err != nil {
-				return nil, err
+			if rtpPort == 0 && c.state != clientStatePreRecord {
+				if sdpPort, ok := c.sdpRTPPort(medi); ok {
+					// in case of errors, fall back to automatic ports.
+					udpRTPListener, udpRTCPListener, _ = createUDPListenerPair(
+						c,
+						false,
+						nil,
+						net.JoinHostPort("", strconv.FormatInt(int64(sdpPort), 10)),
+						net.JoinHostPort("", strconv.FormatInt(int64(sdpPort+1), 10)),
+					)
+				}
+			}
+
+			if udpRTPListener == nil {
+				udpRTPListener, udpRTCPListener, err = createUDPListenerPair(
+					c,
+					false,
+					nil,
+					net.JoinHostPort("", strconv.FormatInt(int64(rtpPort), 10)),
+					net.JoinHostPort("", strconv.FormatInt(int64(rtcpPort), 10)),
+				)
+				if err != nil {
+					return nil, err
+				}
 			}
 
 			th.Delivery = new(headers.TransportDeliveryUnicast)
@@ -2282,7 +2335,8 @@ func (c *Client) findFreeChannelPair() int {
 
 // Setup sends a SETUP request.
 // rtpPort and rtcpPort are used only if transport is UDP.
-// if rtpPort and rtcpPort are zero, they are chosen automatically.
+// if rtpPort and rtcpPort are zero, they are chosen automatically,
+// or taken from the SDP if HonorSDPPortChoice is enabled.
 func (c *Client) Setup(
 	baseURL *base.URL,
 	media *description.Media,

@@ -789,6 +789,48 @@ func TestClientRecord(t *testing.T) {
 	}
 }
 
+func TestClientRecordIgnoreSDPPortChoice(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer l.Close()
+
+	setupPorts := make(chan [2]int, 1)
+	serverDone := make(chan struct{})
+	defer func() { <-serverDone }()
+
+	go func() {
+		defer close(serverDone)
+		sdpPortTestServer(t, l, []int{24000}, setupPorts)
+	}()
+
+	u, err := base.ParseURL("rtsp://" + l.Addr().String() + "/teststream")
+	require.NoError(t, err)
+
+	c := Client{
+		Scheme:             u.Scheme,
+		Host:               u.Host,
+		HonorSDPPortChoice: true,
+		UDPSourcePortRange: [2]uint16{41000, 41001},
+	}
+	err = c.Start()
+	require.NoError(t, err)
+	defer c.Close()
+
+	// medias returned by Describe are reused for recording.
+	sd, _, err := c.Describe(u)
+	require.NoError(t, err)
+
+	_, err = c.Announce(u, sd)
+	require.NoError(t, err)
+
+	_, err = c.Setup(u, sd.Medias[0], 0, 0)
+	require.NoError(t, err)
+	require.Equal(t, [2]int{41000, 41001}, <-setupPorts)
+
+	_, err = c.Record()
+	require.NoError(t, err)
+}
+
 func TestClientRecordSocketError(t *testing.T) {
 	for _, transport := range []string{
 		"udp",
