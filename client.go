@@ -517,9 +517,13 @@ type Client struct {
 	// This can be a security issue.
 	// It defaults to false.
 	AnyPortEnable bool
-	// use the RTP port specified in the SDP media line and the following port
-	// as the client UDP ports, overriding ports passed to Setup.
-	// A zero port leaves the client ports unchanged.
+	// when reading with UDP, use the RTP port recommended by the server in the
+	// SDP media line, and the following port, as client ports.
+	// This means that the server picks which local ports are bound.
+	// It applies only to medias returned by Describe, and only when Setup is
+	// called with zero client ports. The recommendation is ignored, and ports
+	// are chosen automatically, when the port is zero or odd, when it is already
+	// in use by another media, or when it cannot be bound.
 	// It defaults to false.
 	HonorSDPPortChoice bool
 	// If the client is reading with UDP, it must receive
@@ -615,6 +619,7 @@ type Client struct {
 	useGetParameter       bool
 	lastDescribeURL       *base.URL
 	lastDescribeDesc      *description.Session
+	sdpRTPPorts           map[*description.Media]int
 	baseURL               *base.URL
 	announceData          map[*description.Media]*clientAnnounceDataMedia // record
 	setuppedTransport     *SessionTransport
@@ -1075,6 +1080,26 @@ func (c *Client) reset() {
 	c.stdChannelSetupped = false
 	c.setuppedMedias = nil
 	c.tcpCallbackByChannel = nil
+	c.sdpRTPPorts = nil
+}
+
+// sdpRTPPort returns the RTP port recommended in the SDP for a media,
+// if it is usable.
+func (c *Client) sdpRTPPort(medi *description.Media) (int, bool) {
+	port, ok := c.sdpRTPPorts[medi]
+	if !ok || port <= 0 || port >= 65535 || (port%2) != 0 {
+		return 0, false
+	}
+
+	for _, cm := range c.setuppedMedias {
+		for _, l := range []*clientUDPListener{cm.udpRTPListener, cm.udpRTCPListener} {
+			if l != nil && (l.port() == port || l.port() == port+1) {
+				return 0, false
+			}
+		}
+	}
+
+	return port, true
 }
 
 func (c *Client) checkState(allowed map[clientState]struct{}) error {
@@ -1615,12 +1640,6 @@ func (c *Client) doDescribe(u *base.URL) (*description.Session, *base.Response, 
 		return nil, nil, liberrors.ErrClientSDPInvalid{Err: err}
 	}
 
-	for i, md := range ssd.MediaDescriptions {
-		if port := int(md.MediaName.Port.Value); port != 0 {
-			desc.Medias[i].RTPPort = port
-		}
-	}
-
 	baseURL, err := findBaseURL(ssd, res, u)
 	if err != nil {
 		return nil, nil, err
@@ -1629,6 +1648,14 @@ func (c *Client) doDescribe(u *base.URL) (*description.Session, *base.Response, 
 
 	c.lastDescribeURL = u
 	c.lastDescribeDesc = &desc
+
+	c.sdpRTPPorts = nil
+	if c.HonorSDPPortChoice {
+		c.sdpRTPPorts = make(map[*description.Media]int)
+		for i, md := range ssd.MediaDescriptions {
+			c.sdpRTPPorts[desc.Medias[i]] = md.MediaName.Port.Value
+		}
+	}
 
 	return &desc, res, nil
 }
@@ -1839,11 +1866,6 @@ func (c *Client) doSetup(
 		th.Protocol = headers.TransportProtocolUDP
 
 		if protocol == ProtocolUDP {
-			if c.HonorSDPPortChoice && medi.RTPPort > 0 && medi.RTPPort < 65535 {
-				rtpPort = medi.RTPPort
-				rtcpPort = medi.RTPPort + 1
-			}
-
 			if (rtpPort == 0 && rtcpPort != 0) ||
 				(rtpPort != 0 && rtcpPort == 0) {
 				return nil, liberrors.ErrClientUDPPortsZero{}
@@ -1853,15 +1875,30 @@ func (c *Client) doSetup(
 				return nil, liberrors.ErrClientUDPPortsNotConsecutive{}
 			}
 
-			udpRTPListener, udpRTCPListener, err = createUDPListenerPair(
-				c,
-				false,
-				nil,
-				net.JoinHostPort("", strconv.FormatInt(int64(rtpPort), 10)),
-				net.JoinHostPort("", strconv.FormatInt(int64(rtcpPort), 10)),
-			)
-			if err != nil {
-				return nil, err
+			if rtpPort == 0 && c.state != clientStatePreRecord {
+				if sdpPort, ok := c.sdpRTPPort(medi); ok {
+					// in case of errors, fall back to automatic ports.
+					udpRTPListener, udpRTCPListener, _ = createUDPListenerPair(
+						c,
+						false,
+						nil,
+						net.JoinHostPort("", strconv.FormatInt(int64(sdpPort), 10)),
+						net.JoinHostPort("", strconv.FormatInt(int64(sdpPort+1), 10)),
+					)
+				}
+			}
+
+			if udpRTPListener == nil {
+				udpRTPListener, udpRTCPListener, err = createUDPListenerPair(
+					c,
+					false,
+					nil,
+					net.JoinHostPort("", strconv.FormatInt(int64(rtpPort), 10)),
+					net.JoinHostPort("", strconv.FormatInt(int64(rtcpPort), 10)),
+				)
+				if err != nil {
+					return nil, err
+				}
 			}
 
 			th.Delivery = new(headers.TransportDeliveryUnicast)
@@ -2024,8 +2061,7 @@ func (c *Client) doSetup(
 			return nil, liberrors.ErrClientTransportHeaderInvalidDelivery{}
 		}
 
-		serverPorts := thRes.ServerPorts
-		serverPortsValid := serverPorts != nil && !isAnyPort(serverPorts[0]) && !isAnyPort(serverPorts[1])
+		serverPortsValid := thRes.ServerPorts != nil && !isAnyPort(thRes.ServerPorts[0]) && !isAnyPort(thRes.ServerPorts[1])
 
 		if (c.state == clientStatePreRecord || !c.AnyPortEnable) && !serverPortsValid {
 			return nil, liberrors.ErrClientServerPortsNotProvided{}
@@ -2043,24 +2079,24 @@ func (c *Client) doSetup(
 
 		if serverPortsValid {
 			if !c.AnyPortEnable {
-				udpRTPListener.readPort = serverPorts[0]
+				udpRTPListener.readPort = thRes.ServerPorts[0]
 			}
 			udpRTPListener.writeAddr = &net.UDPAddr{
 				IP:   remoteIP,
 				Zone: c.nconn.RemoteAddr().(*net.TCPAddr).Zone,
-				Port: serverPorts[0],
+				Port: thRes.ServerPorts[0],
 			}
 		}
 		udpRTPListener.readIP = remoteIP
 
 		if serverPortsValid {
 			if !c.AnyPortEnable {
-				udpRTCPListener.readPort = serverPorts[1]
+				udpRTCPListener.readPort = thRes.ServerPorts[1]
 			}
 			udpRTCPListener.writeAddr = &net.UDPAddr{
 				IP:   remoteIP,
 				Zone: c.nconn.RemoteAddr().(*net.TCPAddr).Zone,
-				Port: serverPorts[1],
+				Port: thRes.ServerPorts[1],
 			}
 		}
 		udpRTCPListener.readIP = remoteIP
@@ -2299,9 +2335,8 @@ func (c *Client) findFreeChannelPair() int {
 
 // Setup sends a SETUP request.
 // rtpPort and rtcpPort are used only if transport is UDP.
-// If HonorSDPPortChoice is enabled and media.RTPPort is between 1 and 65534,
-// that port and the following port are used instead.
-// If rtpPort and rtcpPort are zero, they are chosen automatically.
+// if rtpPort and rtcpPort are zero, they are chosen automatically,
+// or taken from the SDP if HonorSDPPortChoice is enabled.
 func (c *Client) Setup(
 	baseURL *base.URL,
 	media *description.Media,

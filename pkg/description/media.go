@@ -74,10 +74,6 @@ type Media struct {
 	// Media type.
 	Type MediaType
 
-	// RTP port from the media line.
-	// Zero means the client negotiates its own UDP ports.
-	RTPPort int
-
 	// Media ID (optional).
 	ID string
 
