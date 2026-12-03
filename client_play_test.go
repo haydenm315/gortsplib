@@ -1659,7 +1659,6 @@ func TestClientPlayAnyPort(t *testing.T) {
 				require.Equal(t, base.Describe, req.Method)
 
 				medias := []*description.Media{testH264Media}
-
 				err2 = conn.WriteResponse(&base.Response{
 					StatusCode: base.StatusOK,
 					Header: base.Header{
@@ -1677,6 +1676,7 @@ func TestClientPlayAnyPort(t *testing.T) {
 				var th headers.Transport
 				err2 = th.Unmarshal(req.Header["Transport"])
 				require.NoError(t, err2)
+				require.Equal(t, [2]int{40000, 40001}, *th.ClientPorts)
 
 				l1a, err2 := net.ListenPacket("udp", "localhost:13344")
 				require.NoError(t, err2)
@@ -1756,7 +1756,8 @@ func TestClientPlayAnyPort(t *testing.T) {
 			packetRecv := make(chan struct{})
 
 			c := Client{
-				AnyPortEnable: true,
+				AnyPortEnable:      true,
+				UDPSourcePortRange: [2]uint16{40000, 40001},
 			}
 
 			var med *description.Media
@@ -1775,6 +1776,129 @@ func TestClientPlayAnyPort(t *testing.T) {
 				err = c.WritePacketRTCP(med, &testRTCPPacket)
 				require.NoError(t, err)
 				<-serverRecv
+			}
+		})
+	}
+}
+
+func TestClientPlayHonorSDPPortChoice(t *testing.T) {
+	for _, ca := range []struct {
+		name        string
+		sdpPort     int
+		honorSDP    bool
+		clientPorts [2]int
+	}{
+		{"enabled", 23040, true, [2]int{23040, 23041}},
+		{"disabled", 23040, false, [2]int{40000, 40001}},
+		{"zero port", 0, true, [2]int{40000, 40001}},
+		{"maximum port", 65535, true, [2]int{40000, 40001}},
+	} {
+		t.Run(ca.name, func(t *testing.T) {
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer l.Close()
+
+			rtpListener, err := net.ListenPacket("udp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer rtpListener.Close()
+			rtcpListener, err := net.ListenPacket("udp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer rtcpListener.Close()
+
+			streamURL := "rtsp://" + l.Addr().String() + "/teststream"
+			serverDone := make(chan struct{})
+			defer func() { <-serverDone }()
+			serverTerminate := make(chan struct{})
+			defer close(serverTerminate)
+
+			go func() {
+				defer close(serverDone)
+
+				nconn, err2 := l.Accept()
+				require.NoError(t, err2)
+				defer nconn.Close()
+				conn := conn.NewConn(bufio.NewReader(nconn), nconn)
+
+				req, err2 := conn.ReadRequest()
+				require.NoError(t, err2)
+				require.Equal(t, base.Options, req.Method)
+				err2 = conn.WriteResponse(&base.Response{
+					StatusCode: base.StatusOK,
+					Header: base.Header{
+						"Public": base.HeaderValue{"DESCRIBE, SETUP, PLAY"},
+					},
+				})
+				require.NoError(t, err2)
+				req, err2 = conn.ReadRequest()
+				require.NoError(t, err2)
+				require.Equal(t, base.Describe, req.Method)
+				sdp := mediasToSDP([]*description.Media{testH264Media})
+				sdp = bytes.Replace(sdp, []byte("m=video 0 "),
+					[]byte("m=video "+strconv.Itoa(ca.sdpPort)+" "), 1)
+				err2 = conn.WriteResponse(&base.Response{
+					StatusCode: base.StatusOK,
+					Header: base.Header{
+						"Content-Type": base.HeaderValue{"application/sdp"},
+						"Content-Base": base.HeaderValue{streamURL + "/"},
+					},
+					Body: sdp,
+				})
+				require.NoError(t, err2)
+				req, err2 = conn.ReadRequest()
+				require.NoError(t, err2)
+				require.Equal(t, base.Setup, req.Method)
+				var th headers.Transport
+				err2 = th.Unmarshal(req.Header["Transport"])
+				require.NoError(t, err2)
+				require.NotNil(t, th.ClientPorts)
+				require.Equal(t, ca.clientPorts, *th.ClientPorts)
+
+				err2 = conn.WriteResponse(&base.Response{
+					StatusCode: base.StatusOK,
+					Header: base.Header{
+						"Transport": headers.Transport{
+							Protocol:    headers.TransportProtocolUDP,
+							Delivery:    new(headers.TransportDeliveryUnicast),
+							ClientPorts: th.ClientPorts,
+							ServerPorts: &[2]int{
+								rtpListener.LocalAddr().(*net.UDPAddr).Port,
+								rtcpListener.LocalAddr().(*net.UDPAddr).Port,
+							},
+						}.Marshal(),
+					},
+				})
+				require.NoError(t, err2)
+				req, err2 = conn.ReadRequest()
+				require.NoError(t, err2)
+				require.Equal(t, base.Play, req.Method)
+				err2 = conn.WriteResponse(&base.Response{StatusCode: base.StatusOK})
+				require.NoError(t, err2)
+
+				_, err2 = rtpListener.WriteTo(testRTPPacketMarshaled, &net.UDPAddr{
+					IP:   net.ParseIP("127.0.0.1"),
+					Port: th.ClientPorts[0],
+				})
+				require.NoError(t, err2)
+
+				<-serverTerminate
+			}()
+
+			packetRecv := make(chan struct{}, 1)
+			c := Client{
+				HonorSDPPortChoice: ca.honorSDP,
+				UDPSourcePortRange: [2]uint16{40000, 40001},
+			}
+			err = readAll(&c, streamURL, func(_ *description.Media, _ format.Format, pkt *rtp.Packet) {
+				require.Equal(t, &testRTPPacket, pkt)
+				packetRecv <- struct{}{}
+			})
+			require.NoError(t, err)
+			defer c.Close()
+
+			select {
+			case <-packetRecv:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for RTP packet")
 			}
 		})
 	}

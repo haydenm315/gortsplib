@@ -517,6 +517,11 @@ type Client struct {
 	// This can be a security issue.
 	// It defaults to false.
 	AnyPortEnable bool
+	// use the RTP port specified in the SDP media line and the following port
+	// as the client UDP ports, overriding ports passed to Setup.
+	// A zero port leaves the client ports unchanged.
+	// It defaults to false.
+	HonorSDPPortChoice bool
 	// If the client is reading with UDP, it must receive
 	// at least a packet within this timeout, otherwise it switches to TCP.
 	// It defaults to 3 seconds.
@@ -1610,6 +1615,12 @@ func (c *Client) doDescribe(u *base.URL) (*description.Session, *base.Response, 
 		return nil, nil, liberrors.ErrClientSDPInvalid{Err: err}
 	}
 
+	for i, md := range ssd.MediaDescriptions {
+		if port := int(md.MediaName.Port.Value); port != 0 {
+			desc.Medias[i].RTPPort = port
+		}
+	}
+
 	baseURL, err := findBaseURL(ssd, res, u)
 	if err != nil {
 		return nil, nil, err
@@ -1828,6 +1839,11 @@ func (c *Client) doSetup(
 		th.Protocol = headers.TransportProtocolUDP
 
 		if protocol == ProtocolUDP {
+			if c.HonorSDPPortChoice && medi.RTPPort > 0 && medi.RTPPort < 65535 {
+				rtpPort = medi.RTPPort
+				rtcpPort = medi.RTPPort + 1
+			}
+
 			if (rtpPort == 0 && rtcpPort != 0) ||
 				(rtpPort != 0 && rtcpPort == 0) {
 				return nil, liberrors.ErrClientUDPPortsZero{}
@@ -2008,7 +2024,8 @@ func (c *Client) doSetup(
 			return nil, liberrors.ErrClientTransportHeaderInvalidDelivery{}
 		}
 
-		serverPortsValid := thRes.ServerPorts != nil && !isAnyPort(thRes.ServerPorts[0]) && !isAnyPort(thRes.ServerPorts[1])
+		serverPorts := thRes.ServerPorts
+		serverPortsValid := serverPorts != nil && !isAnyPort(serverPorts[0]) && !isAnyPort(serverPorts[1])
 
 		if (c.state == clientStatePreRecord || !c.AnyPortEnable) && !serverPortsValid {
 			return nil, liberrors.ErrClientServerPortsNotProvided{}
@@ -2026,24 +2043,24 @@ func (c *Client) doSetup(
 
 		if serverPortsValid {
 			if !c.AnyPortEnable {
-				udpRTPListener.readPort = thRes.ServerPorts[0]
+				udpRTPListener.readPort = serverPorts[0]
 			}
 			udpRTPListener.writeAddr = &net.UDPAddr{
 				IP:   remoteIP,
 				Zone: c.nconn.RemoteAddr().(*net.TCPAddr).Zone,
-				Port: thRes.ServerPorts[0],
+				Port: serverPorts[0],
 			}
 		}
 		udpRTPListener.readIP = remoteIP
 
 		if serverPortsValid {
 			if !c.AnyPortEnable {
-				udpRTCPListener.readPort = thRes.ServerPorts[1]
+				udpRTCPListener.readPort = serverPorts[1]
 			}
 			udpRTCPListener.writeAddr = &net.UDPAddr{
 				IP:   remoteIP,
 				Zone: c.nconn.RemoteAddr().(*net.TCPAddr).Zone,
-				Port: thRes.ServerPorts[1],
+				Port: serverPorts[1],
 			}
 		}
 		udpRTCPListener.readIP = remoteIP
@@ -2282,7 +2299,9 @@ func (c *Client) findFreeChannelPair() int {
 
 // Setup sends a SETUP request.
 // rtpPort and rtcpPort are used only if transport is UDP.
-// if rtpPort and rtcpPort are zero, they are chosen automatically.
+// If HonorSDPPortChoice is enabled and media.RTPPort is between 1 and 65534,
+// that port and the following port are used instead.
+// If rtpPort and rtcpPort are zero, they are chosen automatically.
 func (c *Client) Setup(
 	baseURL *base.URL,
 	media *description.Media,
